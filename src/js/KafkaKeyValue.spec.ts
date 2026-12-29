@@ -4,6 +4,7 @@ import KafkaKeyValue, {
   decompressGzipResponse,
   LAST_SEEN_OFFSETS_HEADER_NAME,
   KKV_FETCH_RETRY_OPTIONS,
+  KKV_FETCH_TIMEOUTS,
   NotFoundError,
   UpdateRequestBody,
   KafkaKeyValueWithProducer,
@@ -1013,6 +1014,74 @@ describe('KafkaKeyValue', function () {
       expect(metrics.kafka_key_value_last_seen_offset.labels).toHaveBeenCalledTimes(3);
       expect(metrics.kafka_key_value_last_seen_offset.labels).toHaveBeenLastCalledWith('cache-kkv', 'testtopic01', 'p2');
 
+    });
+  })
+
+  describe('a request that gets no answer', function () {
+
+    // Real sockets, so that node-fetch's own abort is what's tested; only the clock is faked
+    async function silentServer(answer: (url: string, nth: number) => boolean) {
+      const http = await import('http');
+      const seen: string[] = [];
+      const arrivals = new EventEmitter();
+      const srv = http.createServer((req, res) => {
+        const url = req.url as string;
+        seen.push(url);
+        if (answer(url, seen.filter(u => u === url).length)) {
+          res.setHeader(LAST_SEEN_OFFSETS_HEADER_NAME, JSON.stringify([{ topic: 't', partition: 0, offset: 1 }]));
+          res.end(url === '/cache/v1/values' ? JSON.stringify({ foo: 'bar' }) + '\n' : '');
+        }
+        arrivals.emit('request');
+      });
+      await new Promise<void>(resolve => srv.listen(0, '127.0.0.1', resolve));
+      const { port } = srv.address() as { port: number };
+      const metrics = KafkaKeyValue.createMetrics(promClientMock.Counter, promClientMock.Gauge, promClientMock.Histogram);
+      const kkv = new KafkaKeyValue({ cacheHost: `http://127.0.0.1:${port}`, metrics, topicName: 't' });
+      return {
+        kkv, seen,
+        requests: async (n: number) => { while (seen.length < n) await new Promise(resolve => arrivals.once('request', resolve)); },
+        close: () => { kkv.close(); srv.closeAllConnections(); srv.close(); }
+      };
+    }
+
+    beforeEach(() => jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] }));
+    afterEach(() => jest.useRealTimers());
+
+    it('onReady gives up on it and polls again', async function () {
+      const { kkv, seen, requests, close } = await silentServer((_, nth) => nth > 1);
+      try {
+        const ready = kkv.onReady();
+        await requests(1);
+        await jest.advanceTimersByTimeAsync(KKV_FETCH_TIMEOUTS.readinessMs - 1);
+        expect(jest.getTimerCount()).toEqual(1);
+        await jest.advanceTimersByTimeAsync(1 + 3000);
+        await requests(2);
+        await ready;
+        expect(seen).toEqual(['/q/health/ready', '/q/health/ready']);
+        expect(jest.getTimerCount()).toEqual(0);
+      } finally {
+        close();
+      }
+    });
+
+    it('onReady polls again when the kernel gave up on the connection first', async function () {
+      const fetchMock = jest.fn();
+      const metrics = KafkaKeyValue.createMetrics(promClientMock.Counter, promClientMock.Gauge, promClientMock.Histogram);
+      const kkv = new KafkaKeyValue({ cacheHost: 'http://cache-kkv', metrics, topicName: 't', fetchImpl: fetchMock });
+      fetchMock.mockRejectedValueOnce(Object.assign(new Error('connect ETIMEDOUT'), { errno: 'ETIMEDOUT', code: 'ETIMEDOUT' }));
+      fetchMock.mockResolvedValueOnce({ status: 200, text: async () => '' });
+      const ready = kkv.onReady();
+      await jest.advanceTimersByTimeAsync(3000);
+      await ready;
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    it('onReady still rejects on an error that is not about the cache starting', async function () {
+      const fetchMock = jest.fn().mockRejectedValue(Object.assign(new Error('getaddrinfo ENOTFOUND'), { errno: 'ENOTFOUND', code: 'ENOTFOUND' }));
+      const metrics = KafkaKeyValue.createMetrics(promClientMock.Counter, promClientMock.Gauge, promClientMock.Histogram);
+      const kkv = new KafkaKeyValue({ cacheHost: 'http://cache-kkv', metrics, topicName: 't', fetchImpl: fetchMock });
+      await expect(kkv.onReady()).rejects.toThrow('ENOTFOUND');
+      expect(jest.getTimerCount()).toEqual(0);
     });
   })
 

@@ -16,6 +16,11 @@ export const KKV_FETCH_RETRY_OPTIONS = Object.freeze({
   nRetries: Number.parseInt(process.env.KKV_FETCH_NUMBER_RETRIES || '') || 5
 });
 
+/** How long to wait for an answer before the request is given up and retried */
+export const KKV_FETCH_TIMEOUTS = Object.freeze({
+  readinessMs: Number.parseInt(process.env.KKV_READINESS_TIMEOUT_MS || '') || 5000
+});
+
 export interface IKafkaKeyValueImpl { new (options: IKafkaKeyValue): KafkaKeyValue }
 
 export interface IKafkaKeyValue {
@@ -238,6 +243,17 @@ async function retryTimes<T>(fn: () => Promise<T>, options: IRetryOptions): Prom
       ...options,
       nRetries: options.nRetries - 1
     });
+  }
+}
+
+/** Aborts the signal, which is for fetchImpl, if fn has not settled within ms */
+async function withTimeout<T>(ms: number, fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), ms);
+  try {
+    return await fn(controller.signal);
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -491,21 +507,26 @@ export default class KafkaKeyValue {
     };
 
     this.logger.info({ attempt, cacheHost: this.getCacheHost() }, 'Polling cache for readiness');
-    let res;
+    let notReady: { responseBody: string, statusCode: number } | null;
     try {
-      res = await this.fetchImpl(this.getCacheHost() + KKV_CACHE_HOST_READINESS_ENDPOINT, {
-        headers: { 'Content-Type': 'application/json' }
+      notReady = await withTimeout(KKV_FETCH_TIMEOUTS.readinessMs, async signal => {
+        const res = await this.fetchImpl(this.getCacheHost() + KKV_CACHE_HOST_READINESS_ENDPOINT, {
+          headers: { 'Content-Type': 'application/json' },
+          signal
+        });
+        return res.status === 200 ? null : { responseBody: await res.text(), statusCode: res.status };
       });
     } catch (e) {
-      if (e.errno === 'ECONNREFUSED') {
-        this.logger.info({ err: e }, 'Identified as retryable');
+      const cause = updateFailureCause(e);
+      if (cause === 'refused' || cause === 'timeout') {
+        this.logger.info({ err: e, cause }, 'Identified as retryable');
         return retry();
       }
       throw e;
     }
 
-    if (res.status !== 200) {
-      this.logger.info({ responseBody: await res.text(), statusCode: res.status }, 'Cache not ready yet');
+    if (notReady) {
+      this.logger.info(notReady, 'Cache not ready yet');
       return retry();
     }
 

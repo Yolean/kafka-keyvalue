@@ -69,6 +69,9 @@ absent or refusing:
   the same push at once and kkv has a small connection cap.
 - `streamValuesWhenReady(onValue, { retryIntervalMs })` polls readiness and retries the
   stream until it completes, for a consumer that cannot serve without the values.
+- `onReady` gives up on a readiness request that got no answer within 5 s
+  (`KKV_READINESS_TIMEOUT_MS`) and polls again on a new connection. Without a limit the
+  wait is the kernel's, more than two minutes for a connection whose packets are lost.
 - `createMetrics` adds `kafka_key_value_updates_received_total`,
   `kafka_key_value_update_failures_total{cause}` and
   `kafka_key_value_update_pending_keys`; `close()` unsubscribes and cancels retries.
