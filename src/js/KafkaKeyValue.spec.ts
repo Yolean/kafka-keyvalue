@@ -808,8 +808,7 @@ describe('KafkaKeyValue', function () {
       });
 
       const streaming = kkv.streamValues(() => {});
-      await Promise.resolve();
-      await Promise.resolve();
+      await new Promise(resolve => setImmediate(resolve));
       response.body.emit('end');
 
       await streaming;
@@ -1019,6 +1018,9 @@ describe('KafkaKeyValue', function () {
 
   describe('a request that gets no answer', function () {
 
+    const realSetTimeout = setTimeout;
+    const realClearTimeout = clearTimeout;
+
     // Real sockets, so that node-fetch's own abort is what's tested; only the clock is faked
     async function silentServer(answer: (url: string, nth: number) => boolean) {
       const http = await import('http');
@@ -1039,7 +1041,13 @@ describe('KafkaKeyValue', function () {
       const kkv = new KafkaKeyValue({ cacheHost: `http://127.0.0.1:${port}`, metrics, topicName: 't' });
       return {
         kkv, seen,
-        requests: async (n: number) => { while (seen.length < n) await new Promise(resolve => arrivals.once('request', resolve)); },
+        // Rejects within a real second, as jest does not exit while the server is open
+        requests: (n: number) => new Promise<void>((resolve, reject) => {
+          const timer = realSetTimeout(() => reject(new Error(`Got ${seen.length} requests, expected ${n}`)), 1000);
+          const check = () => { if (seen.length >= n) { realClearTimeout(timer); resolve(); } };
+          arrivals.on('request', check);
+          check();
+        }),
         close: () => { kkv.close(); srv.closeAllConnections(); srv.close(); }
       };
     }
@@ -1062,6 +1070,43 @@ describe('KafkaKeyValue', function () {
       } finally {
         close();
       }
+    });
+
+    it('streamValues gives up on it and retries', async function () {
+      const { kkv, seen, requests, close } = await silentServer((_, nth) => nth > 1);
+      try {
+        const values = jest.fn();
+        const streamed = kkv.streamValues(values);
+        await requests(1);
+        await jest.advanceTimersByTimeAsync(KKV_FETCH_TIMEOUTS.valuesMs + KKV_FETCH_RETRY_OPTIONS.intervalMs);
+        await requests(2);
+        await streamed;
+        expect(jest.getTimerCount()).toEqual(0);
+        expect(seen).toEqual(['/cache/v1/values', '/cache/v1/values']);
+        expect(values.mock.calls).toEqual([[{ foo: 'bar' }]]);
+      } finally {
+        close();
+      }
+    });
+
+    it('streamValues does not limit how long the values take once the answer has begun', async function () {
+      const body = new EventEmitter();
+      let signal: any;
+      const fetchMock = jest.fn(async (_: any, init: any) => {
+        signal = init.signal;
+        return { status: 200, ok: true, body, headers: new Map([[LAST_SEEN_OFFSETS_HEADER_NAME, '[]']]) } as any;
+      });
+      const metrics = KafkaKeyValue.createMetrics(promClientMock.Counter, promClientMock.Gauge, promClientMock.Histogram);
+      const kkv = new KafkaKeyValue({ cacheHost: 'http://cache-kkv', metrics, topicName: 't', fetchImpl: fetchMock });
+      const values = jest.fn();
+      const streamed = kkv.streamValues(values);
+      await jest.advanceTimersByTimeAsync(KKV_FETCH_TIMEOUTS.valuesMs * 3);
+      expect(signal.aborted).toEqual(false);
+      body.emit('data', JSON.stringify({ foo: 'bar' }) + '\n');
+      body.emit('end');
+      await streamed;
+      expect(values).toHaveBeenCalledWith({ foo: 'bar' });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
     });
 
     it('onReady polls again when the kernel gave up on the connection first', async function () {

@@ -18,7 +18,9 @@ export const KKV_FETCH_RETRY_OPTIONS = Object.freeze({
 
 /** How long to wait for an answer before the request is given up and retried */
 export const KKV_FETCH_TIMEOUTS = Object.freeze({
-  readinessMs: Number.parseInt(process.env.KKV_READINESS_TIMEOUT_MS || '') || 5000
+  readinessMs: Number.parseInt(process.env.KKV_READINESS_TIMEOUT_MS || '') || 5000,
+  /** Until the answer begins; the values themselves may take longer */
+  valuesMs: Number.parseInt(process.env.KKV_VALUES_TIMEOUT_MS || '') || 10000
 });
 
 export interface IKafkaKeyValueImpl { new (options: IKafkaKeyValue): KafkaKeyValue }
@@ -610,7 +612,9 @@ export default class KafkaKeyValue {
     this.logger.trace({ cache_name: this.getCacheName() }, 'Streaming values for cache started');
 
     const streamTiming = this.metrics.kafka_key_value_stream_latency_seconds.startTimer({ cache_name: this.getCacheName() });
-    const res = await retryTimes(() => this.fetchImpl(`${this.getCacheHost()}/cache/v1/values`), {
+    // Resolves when the answer begins, so the limit does not cut off a long stream
+    const fetchValues = () => withTimeout(KKV_FETCH_TIMEOUTS.valuesMs, signal => this.fetchImpl(`${this.getCacheHost()}/cache/v1/values`, { signal }));
+    const res = await retryTimes(fetchValues, {
       ...KKV_FETCH_RETRY_OPTIONS,
       onRetryAttempt: ({ retriesLeft, error }) => this.logger.warn({ retriesLeft, error }, 'Values request failed, retrying')
     });

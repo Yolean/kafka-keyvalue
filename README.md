@@ -72,6 +72,9 @@ absent or refusing:
 - `onReady` gives up on a readiness request that got no answer within 5 s
   (`KKV_READINESS_TIMEOUT_MS`) and polls again on a new connection. Without a limit the
   wait is the kernel's, more than two minutes for a connection whose packets are lost.
+  `streamValues` does the same when the answer has not begun within 10 s
+  (`KKV_VALUES_TIMEOUT_MS`), but does not limit how long the values then take.
+  `get` has no limit unless called with `abortRequestsAfterMs`.
 - `createMetrics` adds `kafka_key_value_updates_received_total`,
   `kafka_key_value_update_failures_total{cause}` and
   `kafka_key_value_update_pending_keys`; `close()` unsubscribes and cancels retries.
